@@ -54,6 +54,16 @@ type Backend struct {
 	// tray counter for stable default IDs
 	trayCount int
 
+	// active portal notification IDs for RemoveAllNotifications
+	notifIDs map[string]struct{}
+
+	// most recent file paths delivered via AppEventOpenFiles
+	droppedFiles []string
+
+	// currently staged XDG activation token for nested withActivationToken scopes
+	activationTokenMu sync.Mutex
+	activationToken   string
+
 	// frame presentation observability counters
 	presentOK  atomic.Uint64
 	presentErr atomic.Uint64
@@ -82,6 +92,7 @@ func newBackend(lib *Lib, initErr error) *Backend {
 		windows:       make(map[uint64]*backendWindow),
 		trays:         make(map[uint64]*backendTray),
 		pendingFrames: make(map[uint64]*backendWindow),
+		notifIDs:      make(map[string]struct{}),
 	}
 }
 
@@ -296,6 +307,14 @@ func (b *Backend) onAppEvent(ev AppEventData) uint8 {
 		if b.h != nil {
 			b.h.DisplaysChanged()
 		}
+	case AppEventOpenFiles:
+		if paths := ev.OpenFiles(); len(paths) > 0 {
+			b.droppedFiles = append([]string(nil), paths...)
+			if b.h != nil {
+				b.h.OpenFiles(paths)
+			}
+			return EventConsumed
+		}
 	}
 	return EventIgnored
 }
@@ -314,11 +333,11 @@ func (b *Backend) UpdateMenuItem(item *platform.MenuItem) {
 }
 
 func (b *Backend) App() platform.AppController { return appController{b} }
-func (b *Backend) Dialogs() platform.Dialogs   { return dialogs{} }
+func (b *Backend) Dialogs() platform.Dialogs   { return dialogs{b} }
 func (b *Backend) Clipboard() platform.Clipboard {
 	return clipboard{b}
 }
-func (b *Backend) Shell() platform.Shell           { return shell{} }
+func (b *Backend) Shell() platform.Shell           { return shell{b} }
 func (b *Backend) Screen() platform.Screen         { return screen{b} }
 func (b *Backend) Theme() platform.Theme           { return theme{b} }
 func (b *Backend) Power() platform.Power           { return power{} }
@@ -352,16 +371,64 @@ func (b *Backend) RegisterHotkey(int, string, platform.HotkeyOptions) error {
 
 func (b *Backend) UnregisterHotkey(int) {}
 
-func (b *Backend) NotificationsSupported() bool { return false }
+func (b *Backend) NotificationsSupported() bool {
+	if b == nil {
+		return false
+	}
+	return b.app.Load() != nil || os.Getenv("DBUS_SESSION_BUS_ADDRESS") != ""
+}
 
-func (b *Backend) ShowNotification(_ *platform.Notification, done func(error)) {
+func (b *Backend) ShowNotification(n *platform.Notification, done func(error)) {
+	err := b.showNotification(n)
 	if done != nil {
-		done(platform.ErrUnsupported)
+		done(err)
 	}
 }
 
-func (b *Backend) RemoveNotification(string) {}
-func (b *Backend) RemoveAllNotifications()   {}
+func (b *Backend) showNotification(n *platform.Notification) error {
+	if b == nil {
+		return platform.ErrUnsupported
+	}
+	opts, err := buildNotificationOptions(n)
+	if err != nil {
+		return err
+	}
+	app := b.app.Load()
+	if app == nil {
+		return platform.ErrUnsupported
+	}
+	if err := app.PortalShowNotification(opts); err != nil {
+		return err
+	}
+	if b.notifIDs == nil {
+		b.notifIDs = make(map[string]struct{})
+	}
+	b.notifIDs[opts.ID] = struct{}{}
+	return nil
+}
+
+func (b *Backend) RemoveNotification(id string) {
+	if b == nil || id == "" {
+		return
+	}
+	delete(b.notifIDs, id)
+	if app := b.app.Load(); app != nil {
+		_ = app.PortalRemoveNotification(id)
+	}
+}
+
+func (b *Backend) RemoveAllNotifications() {
+	if b == nil || len(b.notifIDs) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(b.notifIDs))
+	for id := range b.notifIDs {
+		ids = append(ids, id)
+	}
+	for _, id := range ids {
+		b.RemoveNotification(id)
+	}
+}
 
 // WebViewAvailable reports false on the pure-Wayland zakochan backend.
 // Apps requiring WebKitGTK webviews can force MYGO_LINUX_BACKEND=gtk.

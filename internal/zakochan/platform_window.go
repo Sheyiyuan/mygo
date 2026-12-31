@@ -111,6 +111,14 @@ func buildPlatformWindowOptions(o *platform.WindowOptions, appName, appID string
 	}
 
 	if o.Flyout != nil {
+		side := uint8(o.Flyout.Side)
+		if side > SideLeft {
+			side = SideBottom
+		}
+		align := uint8(o.Flyout.Align)
+		if align > AlignEnd {
+			align = AlignStart
+		}
 		wopts.Flyout = &FlyoutOptions{
 			ParentWindowID: parentID,
 			TrayID:         flyoutTrayID,
@@ -121,10 +129,11 @@ func buildPlatformWindowOptions(o *platform.WindowOptions, appName, appID string
 				Height: int32(o.Flyout.Anchor.Height),
 			},
 			Gap:       int32(o.Flyout.Gap),
-			Side:      uint8(o.Flyout.Side),
-			Align:     uint8(o.Flyout.Align),
+			Side:      side,
+			Align:     align,
 			Focusable: o.Flyout.Focusable,
-			Popover:   o.Flyout.Popover,
+			// On Wayland xdg_popup, popover grab dismisses focusable flyouts on outside click.
+			Popover: o.Flyout.Popover || o.Flyout.Focusable,
 		}
 		return wopts
 	}
@@ -278,8 +287,6 @@ func (b *Backend) NewWindow(opts *platform.WindowOptions, h platform.WindowHandl
 		maximizable: opts.Maximizable,
 		closable:    opts.Closable,
 		alwaysOnTop: opts.AlwaysOnTop,
-		maximized:   opts.Maximized,
-		fullscreen:  opts.FullScreen,
 		hasShadow:   opts.HasShadow,
 		skipTaskbar: opts.SkipTaskbar,
 	}
@@ -302,11 +309,17 @@ func (b *Backend) onWindowEvent(windowID uint64, ev WindowEventData) uint8 {
 	case WinEventClosed:
 		w.closeInternal(true)
 	case WinEventFocused:
+		if w.focused {
+			return EventIgnored
+		}
 		w.focused = true
 		if w.h != nil {
 			w.h.Focused()
 		}
 	case WinEventBlurred:
+		if !w.focused {
+			return EventIgnored
+		}
 		w.focused = false
 		if w.h != nil {
 			w.h.Blurred()
@@ -322,33 +335,49 @@ func (b *Backend) onWindowEvent(windowID uint64, ev WindowEventData) uint8 {
 			w.h.Moved()
 		}
 	case WinEventMinimized:
+		if w.minimized {
+			return EventIgnored
+		}
 		w.minimized = true
 		if w.h != nil {
 			w.h.Minimized()
 		}
 	case WinEventRestored:
+		wasMinOrMax := w.minimized || w.maximized
 		w.minimized = false
 		w.maximized = false
-		if w.h != nil {
+		if wasMinOrMax && w.h != nil {
 			w.h.Restored()
 		}
 	case WinEventMaximized:
+		if w.maximized {
+			return EventIgnored
+		}
 		w.maximized = true
 		w.minimized = false
 		if w.h != nil {
 			w.h.Maximized()
 		}
 	case WinEventUnmaximized:
+		if !w.maximized {
+			return EventIgnored
+		}
 		w.maximized = false
 		if w.h != nil {
 			w.h.Unmaximized()
 		}
 	case WinEventEnteredFullscreen:
+		if w.fullscreen {
+			return EventIgnored
+		}
 		w.fullscreen = true
 		if w.h != nil {
 			w.h.EnteredFullScreen()
 		}
 	case WinEventLeftFullscreen:
+		if !w.fullscreen {
+			return EventIgnored
+		}
 		w.fullscreen = false
 		if w.h != nil {
 			w.h.LeftFullScreen()
@@ -463,6 +492,10 @@ func (w *backendWindow) Show() {
 	if w.closed || w.native == nil {
 		return
 	}
+	if w.opts.Flyout != nil && !w.opts.Flyout.Focusable {
+		w.ShowInactive()
+		return
+	}
 	w.visible = true
 	_ = w.native.Show()
 	if w.surf != nil && (w.surf.frameWanted || !w.surf.hasPresented) {
@@ -486,13 +519,24 @@ func (w *backendWindow) Hide() {
 		return
 	}
 	w.visible = false
-	w.focused = false
+	w.maximized = false
+	w.fullscreen = false
 	if w.surf != nil {
 		w.surf.configured = false
 		w.surf.hasPresented = false
 	}
 	if w.native != nil {
 		_ = w.native.Hide()
+	}
+	// Do not clear w.focused before w.native.Hide() so any synchronous
+	// WinEventBlurred drives WindowHandler.Blurred() normally; if w.focused
+	// is still true after Hide returns (e.g. queued/async event or no native
+	// handle), synchronize focus state and emit Blurred() once here.
+	if w.focused {
+		w.focused = false
+		if w.h != nil {
+			w.h.Blurred()
+		}
 	}
 }
 
@@ -525,7 +569,7 @@ func (w *backendWindow) IsFocused() bool {
 		return false
 	}
 	if f, err := w.native.IsFocused(); err == nil {
-		w.focused = f
+		return f
 	}
 	return w.focused
 }
@@ -648,7 +692,26 @@ func (w *backendWindow) SetMenu(*platform.Menu)                 {}
 func (w *backendWindow) SetAutoHideMenu(bool)                   {}
 func (w *backendWindow) TitleBar() platform.TitleBar            { return platform.TitleBar{} }
 func (w *backendWindow) TitleBarDoubleClicked()                 {}
-func (w *backendWindow) PlaceFlyout(platform.Flyout, platform.Size) {}
+func (w *backendWindow) PlaceFlyout(f platform.Flyout, size platform.Size) {
+	if w.closed || w.opts.Flyout == nil {
+		return
+	}
+	flyoutCopy := f
+	w.opts.Flyout = &flyoutCopy
+	reqW := max(size.Width, 1)
+	reqH := max(size.Height, 1)
+	if f.Tray != nil && w.b != nil {
+		work := platform.PrimaryWorkArea(w.b.Screen().Displays())
+		if work.Width > 0 && work.Height > 0 {
+			w.SetBounds(platform.Centered(platform.Size{Width: reqW, Height: reqH}, work))
+			return
+		}
+	}
+	b := w.Bounds()
+	b.Width = reqW
+	b.Height = reqH
+	w.SetBounds(b)
+}
 
 func (w *backendWindow) SetSkipTaskbar(v bool) {
 	w.skipTaskbar = v
@@ -740,7 +803,12 @@ func (*backendWindow) PrintToPDF(_ platform.PDFOptions, cb func([]byte, error)) 
 		cb(nil, platform.ErrUnsupported)
 	}
 }
-func (*backendWindow) DroppedFiles() []string { return nil }
+func (w *backendWindow) DroppedFiles() []string {
+	if w == nil || w.b == nil || len(w.b.droppedFiles) == 0 {
+		return nil
+	}
+	return append([]string(nil), w.b.droppedFiles...)
+}
 func (*backendWindow) Print()                 {}
 
 func rectToZako(r platform.Rect) Rect {

@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"image/png"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/internal/appbackend"
+	"github.com/egoist/mygo/internal/platform"
 	"github.com/egoist/mygo/internal/zakochan"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -235,7 +237,186 @@ func TestZakochanWaylandEndToEnd(t *testing.T) {
 	}
 	t.Logf("tray created successfully: visible=%v dark=%v", tray.Visible(), tray.Dark())
 
-	// 6. Hard assertion: /proc/self/maps MUST contain ZERO GTK / GLib / GIO / AppIndicator / gtk4-layer-shell libraries!
+	// 6. M2 xdg_toplevel desktop window creation, title, state toggles, and rendering.
+	deskReady := make(chan struct{}, 1)
+	deskWin := mygo.NewWindow(mygo.WindowOptions{
+		Title:  "Zakochan M2 Desktop",
+		Width:  360,
+		Height: 240,
+		Hidden: true,
+		Content: ui.View(func() {
+			ui.Box().Style(
+				style.Size(360, 240),
+				style.Background(style.RGB(24, 28, 38)),
+			)
+		}),
+	})
+	defer deskWin.Destroy()
+	deskWin.OnReadyToShow(func() {
+		select {
+		case deskReady <- struct{}{}:
+		default:
+		}
+	})
+	deskWin.Show()
+	select {
+	case <-deskReady:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for desktop xdg_toplevel OnReadyToShow")
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	deskWin.SetTitle("Zakochan M2 Desktop Updated")
+	if got := deskWin.Title(); got != "Zakochan M2 Desktop Updated" {
+		t.Fatalf("deskWin.Title() = %q, want Zakochan M2 Desktop Updated", got)
+	}
+	deskWin.Maximize()
+	time.Sleep(50 * time.Millisecond)
+	deskWin.Unmaximize()
+	time.Sleep(50 * time.Millisecond)
+	deskWin.SetFullScreen(true)
+	time.Sleep(50 * time.Millisecond)
+	deskWin.Restore()
+	time.Sleep(50 * time.Millisecond)
+	// Verify Hide clears maximized/fullscreen state cleanly and stays hidden.
+	deskWin.Hide()
+	time.Sleep(50 * time.Millisecond)
+	if deskWin.IsVisible() || deskWin.IsMaximized() || deskWin.IsFullScreen() {
+		t.Fatalf("deskWin after Hide: visible=%v maximized=%v fullscreen=%v, want all false",
+			deskWin.IsVisible(), deskWin.IsMaximized(), deskWin.IsFullScreen())
+	}
+	deskWin.Show()
+	time.Sleep(80 * time.Millisecond)
+	t.Logf("xdg_toplevel desktop window verified: bounds=%+v", deskWin.Bounds())
+
+	// 7. M2 xdg_popup Flyout attached to xdg_toplevel parent + PlaceFlyout.
+	flyoutReady := make(chan struct{}, 1)
+	flyoutWin := mygo.NewFlyout(mygo.FlyoutOptions{
+		Parent:    deskWin,
+		Anchor:    mygo.Rectangle{X: 24, Y: 24, Width: 80, Height: 28},
+		Placement: mygo.PlacementBottomStart,
+		Gap:       6,
+		Width:     180,
+		Height:    100,
+		Focusable: false,
+		Hidden:    true,
+		Content: ui.View(func() {
+			ui.Box().Style(
+				style.Size(180, 100),
+				style.Background(style.RGBA(40, 48, 68, 240)),
+				style.Radius(8),
+			)
+		}),
+	})
+	defer flyoutWin.Destroy()
+	flyoutWin.OnReadyToShow(func() {
+		select {
+		case flyoutReady <- struct{}{}:
+		default:
+		}
+	})
+	flyoutWin.ShowInactive()
+	select {
+	case <-flyoutReady:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for flyout xdg_popup OnReadyToShow")
+	}
+	time.Sleep(80 * time.Millisecond)
+	if !flyoutWin.IsVisible() {
+		t.Fatal("expected flyoutWin.IsVisible() == true")
+	}
+	t.Logf("xdg_popup flyout verified: bounds=%+v", flyoutWin.Bounds())
+
+	// 8. M2 SetTextInput live IME call on surface (enable CJK surrounding -> disable).
+	imeDone := make(chan error, 1)
+	mygo.App.WhenReady(func() {
+		surfWin, err := zb.NewWindow(&platform.WindowOptions{
+			Title:     "IME Probe",
+			Width:     240,
+			Height:    120,
+			Focusable: true,
+			Surface:   true,
+		}, nil)
+		if err != nil {
+			imeDone <- err
+			return
+		}
+		defer surfWin.Close()
+		surfWin.Show()
+		s := surfWin.Surface()
+		s.SetTextInput(platform.TextInputState{
+			Active: true,
+			Text:   "你好世界",
+			Start:  1,
+			End:    2,
+			Caret:  platform.RectF{X: 16, Y: 24, W: 2, H: 20},
+			Traits: platform.TextTraits{Multiline: true},
+		})
+		s.SetTextInput(platform.TextInputState{Active: false})
+		imeDone <- nil
+	})
+	if err := <-imeDone; err != nil {
+		t.Fatalf("live SetTextInput probe failed: %v", err)
+	}
+	t.Log("SetTextInput live IME probe passed")
+
+	// 9. M2 native Wayland Clipboard text / PNG image / lightweight Formats() / clear self-read loopback.
+	const clipSample = "你好 zakochan M2 Wayland 剪贴板"
+	mygo.Clipboard.WriteText(clipSample)
+	if fmts := mygo.Clipboard.AvailableFormats(); !slices.Contains(fmts, "text/plain") {
+		t.Fatalf("Clipboard.AvailableFormats() after WriteText = %v, want text/plain", fmts)
+	}
+	if got := mygo.Clipboard.ReadText(); got != clipSample {
+		t.Fatalf("Clipboard.ReadText() = %q, want %q", got, clipSample)
+	}
+	clipPNG := makeTestPNG(16, 16, color.NRGBA{R: 255, G: 96, B: 64, A: 255})
+	if err := mygo.Clipboard.WriteImage(clipPNG); err != nil {
+		t.Fatalf("Clipboard.WriteImage(valid PNG) failed: %v", err)
+	}
+	if fmts := mygo.Clipboard.AvailableFormats(); !slices.Contains(fmts, "image/png") {
+		t.Fatalf("Clipboard.AvailableFormats() after WriteImage = %v, want image/png", fmts)
+	}
+	if gotPNG := mygo.Clipboard.ReadImage(); !bytes.Equal(gotPNG, clipPNG) {
+		t.Fatalf("Clipboard.ReadImage() mismatch: got %d bytes, want %d bytes", len(gotPNG), len(clipPNG))
+	}
+	if err := mygo.Clipboard.WriteImage([]byte("not-a-png")); err == nil {
+		t.Fatal("Clipboard.WriteImage(invalid) = nil, want error")
+	}
+	mygo.Clipboard.Clear()
+	t.Logf("native Wayland Clipboard text/PNG/formats/clear loopback verified (post-clear formats=%v)", mygo.Clipboard.AvailableFormats())
+
+	// 10. M2 Portal argument validation (non-blocking, zero GUI popups).
+	portalCheck := make(chan error, 1)
+	mygo.App.WhenReady(func() {
+		if !zb.NotificationsSupported() {
+			portalCheck <- fmt.Errorf("NotificationsSupported() = false, want true")
+			return
+		}
+		if err := zb.Shell().OpenExternal(""); err == nil {
+			portalCheck <- fmt.Errorf("Shell.OpenExternal(\"\") = nil, want error")
+			return
+		}
+		if err := zb.Shell().OpenExternal("not a valid uri :::"); err == nil {
+			portalCheck <- fmt.Errorf("Shell.OpenExternal(invalid) = nil, want error")
+			return
+		}
+		var notifErr error
+		zb.ShowNotification(&platform.Notification{ID: "", Title: "Empty ID"}, func(err error) {
+			notifErr = err
+		})
+		if notifErr == nil {
+			portalCheck <- fmt.Errorf("ShowNotification(empty ID) = nil, want error")
+			return
+		}
+		zb.RemoveNotification("")
+		portalCheck <- nil
+	})
+	if err := <-portalCheck; err != nil {
+		t.Fatalf("Portal validation failed: %v", err)
+	}
+	t.Log("Portal non-blocking parameter validation verified")
+
+	// 11. Hard assertion: /proc/self/maps MUST contain ZERO GTK / GLib / GIO / AppIndicator / gtk4-layer-shell libraries!
 	mapsData, err := os.ReadFile("/proc/self/maps")
 	if err != nil {
 		t.Fatalf("failed to read /proc/self/maps: %v", err)

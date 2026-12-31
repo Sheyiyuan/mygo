@@ -34,6 +34,13 @@ type backendSurface struct {
 	hasPresented bool
 	frameWanted  bool
 	inFrame      bool
+
+	// IME / text input state synchronized with zwp_text_input_v3.
+	input             platform.TextInputState
+	lastSurrounding   string
+	lastContext       platform.TextContext
+	hasLastContext    bool
+	clientComposition platform.InputComposition
 }
 
 func newBackendSurface(w *backendWindow) *backendSurface {
@@ -176,28 +183,64 @@ func (s *backendSurface) SetCursor(c platform.Cursor) {
 }
 
 func (s *backendSurface) SetTextInput(t platform.TextInputState) {
+	prev := s.input
+	if prev.Client != nil && (prev.Client != t.Client || !t.Active || t.NoInputMethod) {
+		s.clientComposition.Cancel(prev.Client)
+	} else if prev.Active && (!t.Active || prev.Client != t.Client || t.NoInputMethod) {
+		s.clientComposition.Reset()
+	}
+	switchedActiveClient := prev.Active && !prev.NoInputMethod &&
+		t.Active && !t.NoInputMethod &&
+		prev.Client != t.Client
+
+	s.input = t
+	opts, ctx, hasCtx := buildPlatformTextInputOptionsWithContext(t)
+	s.lastSurrounding = opts.SurroundingText
+	s.lastContext = ctx
+	s.hasLastContext = hasCtx
 	if s.w == nil || s.w.closed || s.w.native == nil {
 		return
 	}
-	_ = s.w.native.SetTextInput(buildPlatformTextInputOptions(t))
+	if switchedActiveClient {
+		_ = s.w.native.SetTextInput(TextInputOptions{Active: false})
+	}
+	_ = s.w.native.SetTextInput(opts)
 }
 
 func buildPlatformTextInputOptions(t platform.TextInputState) TextInputOptions {
+	opts, _, _ := buildPlatformTextInputOptionsWithContext(t)
+	return opts
+}
+
+func buildPlatformTextInputOptionsWithContext(t platform.TextInputState) (TextInputOptions, platform.TextContext, bool) {
 	text := t.Text
 	cursorByte := runeOffsetToUTF8Byte(text, t.End)
 	anchorByte := runeOffsetToUTF8Byte(text, t.Start)
+	var ctx platform.TextContext
+	var hasCtx bool
 	if t.Client != nil {
-		ctx := platform.ClientTextContext(t.Client)
+		ctx = platform.ClientTextContext(t.Client)
+		hasCtx = true
 		text = ctx.Text
+		anchorU16 := ctx.Start
+		if ctx.Caret == ctx.Start {
+			anchorU16 = ctx.End
+		}
 		cursorByte = platform.UTF16ByteOffset(ctx.Text, ctx.Caret)
-		anchorByte = platform.UTF16ByteOffset(ctx.Text, ctx.Start)
+		anchorByte = platform.UTF16ByteOffset(ctx.Text, anchorU16)
+	}
+	caret := RectF{
+		X:      sanitizeFinite(t.Caret.X),
+		Y:      sanitizeFinite(t.Caret.Y),
+		Width:  max(0, sanitizeFinite(t.Caret.W)),
+		Height: max(0, sanitizeFinite(t.Caret.H)),
 	}
 	return TextInputOptions{
 		Active:          t.Active,
 		NoInputMethod:   t.NoInputMethod,
 		Multiline:       t.Traits.Multiline,
 		Secure:          t.Traits.Secure,
-		Caret:           RectF{X: t.Caret.X, Y: t.Caret.Y, Width: t.Caret.W, Height: t.Caret.H},
+		Caret:           caret,
 		SurroundingText: text,
 		CursorByte:      int32(cursorByte),
 		AnchorByte:      int32(anchorByte),
@@ -205,7 +248,14 @@ func buildPlatformTextInputOptions(t platform.TextInputState) TextInputOptions {
 		ReturnKeyKind:   uint8(t.Traits.ReturnKey),
 		CapitalizeKind:  uint8(t.Traits.Capitalize),
 		AutocorrectKind: uint8(t.Traits.Autocorrect),
+	}, ctx, hasCtx
+}
+
+func sanitizeFinite(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
 	}
+	return v
 }
 
 func (s *backendSurface) UpdateAccessibility(*platform.AccessTree) {}
@@ -289,9 +339,51 @@ func (b *Backend) onSurfaceEvent(windowID uint64, ev SurfaceEventData) uint8 {
 
 	case SurfEventPointerMove, SurfEventPointerDown, SurfEventPointerUp:
 		b.updateCursorPoint(w, ev.X, ev.Y)
+		if ev.Kind == SurfEventPointerDown {
+			s.clientComposition.Reset()
+		}
+
+	case SurfEventBlur:
+		s.clientComposition.Reset()
+
+	case SurfEventTextInput:
+		if c := s.input.Client; c != nil {
+			var replaceRange *platform.TextRange
+			if ev.HasReplace() && s.hasLastContext {
+				fromU16, toU16 := utf8ReplaceRangeToUTF16(s.lastSurrounding, int(ev.ReplaceStart), int(ev.ReplaceEnd))
+				r := s.lastContext.Range(platform.TextRange{Start: fromU16, End: toU16})
+				replaceRange = &r
+			}
+			s.clientComposition.Replace(c, replaceRange, ev.Text)
+			if s.input.Client == c {
+				ctx := platform.ClientTextContext(c)
+				s.lastContext = ctx
+				s.lastSurrounding = ctx.Text
+				s.hasLastContext = true
+			}
+			return EventConsumed
+		}
+
+	case SurfEventTextComposition:
+		if c := s.input.Client; c != nil {
+			if ev.Canceled() || ev.Text == "" {
+				s.clientComposition.Cancel(c)
+				return EventConsumed
+			}
+			s.clientComposition.Reset()
+			sel := preeditSelectionUTF16(ev)
+			var replaceRange *platform.TextRange
+			if ev.HasReplace() && s.hasLastContext {
+				fromU16, toU16 := utf8ReplaceRangeToUTF16(s.lastSurrounding, int(ev.ReplaceStart), int(ev.ReplaceEnd))
+				r := s.lastContext.Range(platform.TextRange{Start: fromU16, End: toU16})
+				replaceRange = &r
+			}
+			c.SetMarkedText(replaceRange, ev.Text, sel)
+			return EventConsumed
+		}
 	}
 
-	pev, handledPtr, ok := translateSurfaceEvent(ev)
+	pev, handledPtr, ok := translateSurfaceEventWithSurrounding(ev, s.lastSurrounding)
 	if !ok || w.h == nil {
 		return EventIgnored
 	}
@@ -316,9 +408,17 @@ func (b *Backend) updateCursorPoint(w *backendWindow, localX, localY float64) {
 }
 
 // translateSurfaceEvent converts a zakochan SurfaceEventData into a
-// platform.SurfaceEvent. For KeyPressed, handledPtr is attached to ev.Handled
-// so callers can encode EventHandled in the callback return bitmask.
+// platform.SurfaceEvent without surrounding-text context. For KeyPressed,
+// handledPtr is attached to ev.Handled so callers can encode EventHandled in
+// the callback return bitmask.
 func translateSurfaceEvent(ev SurfaceEventData) (pev platform.SurfaceEvent, handledPtr *bool, ok bool) {
+	return translateSurfaceEventWithSurrounding(ev, "")
+}
+
+// translateSurfaceEventWithSurrounding converts a zakochan SurfaceEventData
+// into a platform.SurfaceEvent, mapping UTF-8 byte replace ranges against
+// surroundingText into rune indices safely.
+func translateSurfaceEventWithSurrounding(ev SurfaceEventData, surroundingText string) (pev platform.SurfaceEvent, handledPtr *bool, ok bool) {
 	switch ev.Kind {
 	case SurfEventFrame:
 		return platform.SurfaceEvent{
@@ -368,7 +468,15 @@ func translateSurfaceEvent(ev SurfaceEventData) (pev platform.SurfaceEvent, hand
 		}, nil, true
 
 	case SurfEventPointerCancel:
-		return platform.SurfaceEvent{Kind: platform.PointerCancel}, nil, true
+		return platform.SurfaceEvent{
+			Kind:    platform.PointerCancel,
+			X:       ev.X,
+			Y:       ev.Y,
+			Mods:    platform.Modifiers(ev.Mods),
+			Pointer: platform.PointerKind(ev.PointerKind),
+			Touch:   ev.PointerKind == PointerTouch,
+			Time:    ev.TimeSeconds * 1000.0,
+		}, nil, true
 
 	case SurfEventPointerLeave:
 		return platform.SurfaceEvent{Kind: platform.PointerLeave}, nil, true
@@ -440,26 +548,37 @@ func translateSurfaceEvent(ev SurfaceEventData) (pev platform.SurfaceEvent, hand
 		}, nil, true
 
 	case SurfEventTextInput:
+		var from, to int
+		if ev.HasReplace() {
+			from, to = utf8ReplaceRangeToRunes(surroundingText, int(ev.ReplaceStart), int(ev.ReplaceEnd))
+		}
 		return platform.SurfaceEvent{
 			Kind:    platform.TextInput,
 			Text:    ev.Text,
 			Replace: ev.HasReplace(),
-			From:    int(ev.ReplaceStart),
-			To:      int(ev.ReplaceEnd),
+			From:    from,
+			To:      to,
 		}, nil, true
 
 	case SurfEventTextComposition:
+		if ev.Canceled() || ev.Text == "" {
+			return platform.SurfaceEvent{Kind: platform.TextComposition}, nil, true
+		}
 		caret := utf8.RuneCountInString(ev.Text)
 		if ev.HasCaret() && ev.CaretBeginByte >= 0 {
 			caret = utf8ByteOffsetToRune(ev.Text, int(ev.CaretBeginByte))
+		}
+		var from, to int
+		if ev.HasReplace() {
+			from, to = utf8ReplaceRangeToRunes(surroundingText, int(ev.ReplaceStart), int(ev.ReplaceEnd))
 		}
 		return platform.SurfaceEvent{
 			Kind:    platform.TextComposition,
 			Text:    ev.Text,
 			Caret:   caret,
 			Replace: ev.HasReplace(),
-			From:    int(ev.ReplaceStart),
-			To:      int(ev.ReplaceEnd),
+			From:    from,
+			To:      to,
 		}, nil, true
 
 	case SurfEventFocus:
@@ -482,14 +601,82 @@ func translateSurfaceEvent(ev SurfaceEventData) (pev platform.SurfaceEvent, hand
 	}
 }
 
-func utf8ByteOffsetToRune(s string, byteOff int) int {
+// clampUTF8Floor rounds byteOff down to the nearest valid UTF-8 rune start
+// boundary in s, clamped to [0, len(s)].
+func clampUTF8Floor(s string, byteOff int) int {
 	if byteOff <= 0 {
 		return 0
 	}
 	if byteOff >= len(s) {
-		return utf8.RuneCountInString(s)
+		return len(s)
 	}
-	return utf8.RuneCountInString(s[:byteOff])
+	for byteOff > 0 && !utf8.RuneStart(s[byteOff]) {
+		byteOff--
+	}
+	return byteOff
+}
+
+// clampUTF8Ceil rounds byteOff up to the nearest valid UTF-8 rune boundary
+// in s, clamped to [0, len(s)].
+func clampUTF8Ceil(s string, byteOff int) int {
+	if byteOff <= 0 {
+		return 0
+	}
+	if byteOff >= len(s) {
+		return len(s)
+	}
+	for byteOff < len(s) && !utf8.RuneStart(s[byteOff]) {
+		byteOff++
+	}
+	return byteOff
+}
+
+// utf8ByteOffsetToRune converts a UTF-8 byte offset in s to a rune index,
+// flooring mid-character byte offsets safely to the start of their rune.
+func utf8ByteOffsetToRune(s string, byteOff int) int {
+	return utf8.RuneCountInString(s[:clampUTF8Floor(s, byteOff)])
+}
+
+// utf8ByteOffsetToUTF16 converts a UTF-8 byte offset in s to a UTF-16 code
+// unit offset, flooring mid-character byte offsets safely.
+func utf8ByteOffsetToUTF16(s string, byteOff int) int {
+	return platform.UTF16Len(s[:clampUTF8Floor(s, byteOff)])
+}
+
+func utf8ReplaceRangeToRunes(surrounding string, startByte, endByte int) (from, to int) {
+	if surrounding == "" {
+		s := max(0, startByte)
+		e := max(s, endByte)
+		return s, e
+	}
+	s := clampUTF8Floor(surrounding, startByte)
+	e := clampUTF8Ceil(surrounding, endByte)
+	if e < s {
+		e = s
+	}
+	return utf8.RuneCountInString(surrounding[:s]), utf8.RuneCountInString(surrounding[:e])
+}
+
+func utf8ReplaceRangeToUTF16(surrounding string, startByte, endByte int) (from, to int) {
+	s := clampUTF8Floor(surrounding, startByte)
+	e := clampUTF8Ceil(surrounding, endByte)
+	if e < s {
+		e = s
+	}
+	return platform.UTF16Len(surrounding[:s]), platform.UTF16Len(surrounding[:e])
+}
+
+func preeditSelectionUTF16(ev SurfaceEventData) platform.TextRange {
+	if !ev.HasCaret() || ev.CaretBeginByte < 0 {
+		end := platform.UTF16Len(ev.Text)
+		return platform.TextRange{Start: end, End: end}
+	}
+	start := utf8ByteOffsetToUTF16(ev.Text, int(ev.CaretBeginByte))
+	end := start
+	if ev.CaretEndByte >= 0 {
+		end = utf8ByteOffsetToUTF16(ev.Text, int(ev.CaretEndByte))
+	}
+	return platform.NormalizeTextRange(platform.TextRange{Start: start, End: end})
 }
 
 func runeOffsetToUTF8Byte(s string, runeOff int) int {
