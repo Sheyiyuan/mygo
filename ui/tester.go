@@ -605,9 +605,11 @@ func (t *Tester) Find(s string) (Rect, bool) {
 // field, or what is inside one, as a button's text) and that a click at
 // its middle reaches, nothing covering it; else the first that takes no
 // clicks and that nothing taking clicks covers, as a text. So a button
-// is clicked rather than a toast showing the same words. It returns an
-// error, sending nothing, when no element shows s or every one is
-// covered; ClickAt clicks a point whatever is there.
+// is clicked rather than a toast showing the same words. It does not
+// scroll an element into view: it returns an error, sending nothing,
+// when no element shows s or every one is scrolled or clipped out of
+// view, covered, empty or outside the window. ClickAt clicks a point
+// whatever is there.
 func (t *Tester) Click(s string) error {
 	id, err := t.clickTarget(s)
 	if err != nil {
@@ -615,6 +617,102 @@ func (t *Tester) Click(s string) error {
 	}
 	t.ClickAt(t.e.windowRect(t.e.shownBox(id)).Center())
 	return nil
+}
+
+// clickMiss records why candidate elements could not take a named click.
+type clickMiss uint8
+
+const (
+	missEmpty clickMiss = 1 << iota
+	missScrolled
+	missClipped
+	missOutside
+	missScrollbar
+	missCovered
+)
+
+func (m clickMiss) String() string {
+	var parts []string
+	if m&missScrolled != 0 {
+		parts = append(parts, "it is scrolled out of view (scroll it into view first)")
+	}
+	if m&missClipped != 0 {
+		parts = append(parts, "it is clipped out of view")
+	}
+	if m&missScrollbar != 0 {
+		parts = append(parts, "a scroll bar covers it")
+	}
+	if m&missCovered != 0 {
+		parts = append(parts, "another element covers it or it ignores input")
+	}
+	if m&missEmpty != 0 {
+		parts = append(parts, "it has no size")
+	}
+	if m&missOutside != 0 {
+		parts = append(parts, "it is outside the window")
+	}
+	if len(parts) == 0 {
+		return "another element covers it, it has no size, or it is outside the window"
+	}
+	return strings.Join(parts, ", or ")
+}
+
+// unreachableMiss reports why an element whose shown box r failed
+// reachable could not be clicked.
+func (t *Tester) unreachableMiss(id nodeID, r Rect) clickMiss {
+	if r.W <= 0 || r.H <= 0 {
+		return missEmpty
+	}
+	if m := t.clipMiss(id, r.Center()); m != 0 {
+		return m
+	}
+	return missOutside
+}
+
+// clipMiss reports whether p, the middle of id, is hidden by a scroll
+// container or a clipping ancestor (or id's own ClipInset/Collapse).
+func (t *Tester) clipMiss(id nodeID, p Point) clickMiss {
+	e := t.e
+	for a := id; a != 0; a = e.n(a).parent {
+		if e.n(a).kind == kindGroup {
+			continue
+		}
+		if part, cut := e.paintedPart(a); cut && !part.Contains(p) {
+			return missClipped
+		}
+		if a != id {
+			x := e.ext[a]
+			if pa, ok := x.virtual().(placesAlone); !ok || !pa.placesAlone() {
+				st := e.style(a)
+				sx, sy := st.scrolls()
+				virtY := x != nil && x.scroll.virt != nil
+				virtX := false
+				if virtY {
+					_, virtX = x.scroll.virt.(sideRevealer)
+				}
+				if sx || sy || virtY {
+					box := e.innerBox(a)
+					if box.W <= 0 || box.H <= 0 {
+						return missClipped
+					}
+					outX := p.X < box.X || p.X >= box.X+box.W
+					outY := p.Y < box.Y || p.Y >= box.Y+box.H
+					if outX && !(sx || virtX) || outY && !(sy || virtY) {
+						return missClipped
+					}
+					if outX || outY {
+						return missScrolled
+					}
+				} else if st.clips() && !st.clipTo(e.innerBox(a)).Contains(p) {
+					return missClipped
+				}
+			}
+		}
+		if e.n(a).lifted {
+			break
+		}
+	}
+	return 0
 }
 
 // clickTarget returns the element Click clicks for s.
@@ -625,9 +723,11 @@ func (t *Tester) clickTarget(s string) (nodeID, error) {
 		return 0, fmt.Errorf("ui: no element labeled %q among %q", s, t.Texts())
 	}
 	var plain nodeID
+	var miss clickMiss
 	for _, id := range ids {
 		r := e.shownBox(id)
 		if !t.reachable(r) {
+			miss |= t.unreachableMiss(id, r)
 			continue
 		}
 		if taken, own := t.pageTakes(id, r); taken {
@@ -635,11 +735,13 @@ func (t *Tester) clickTarget(s string) (nodeID, error) {
 			if own {
 				return id, nil
 			}
+			miss |= missCovered
 			continue
 		}
 		if _, under := e.hitUnder(r.Center()); under != 0 {
 			if bar, _, _ := e.barAt(under, r.Center()); bar != 0 {
 				// A scroll bar that shows takes the press.
+				miss |= missScrollbar
 				continue
 			}
 		}
@@ -656,11 +758,16 @@ func (t *Tester) clickTarget(s string) (nodeID, error) {
 		if want == 0 && got == 0 && plain == 0 {
 			plain = id
 		}
+		if m := t.clipMiss(id, r.Center()); m != 0 {
+			miss |= m
+		} else {
+			miss |= missCovered
+		}
 	}
 	if plain != 0 {
 		return plain, nil
 	}
-	return 0, fmt.Errorf("ui: no element labeled %q takes a click at its middle: another or a scroll bar covers it, it has no size, or it is outside the window", s)
+	return 0, fmt.Errorf("ui: no element labeled %q takes a click at its middle: %s", s, miss)
 }
 
 // reachable reports whether the middle of r, a box of the content, is in
@@ -682,15 +789,18 @@ func (t *Tester) rightClickTarget(s string) (nodeID, error) {
 	if len(ids) == 0 {
 		return 0, fmt.Errorf("ui: no element labeled %q among %q", s, t.Texts())
 	}
+	var miss clickMiss
 	for _, id := range ids {
 		r := e.shownBox(id)
 		if !t.reachable(r) {
+			miss |= t.unreachableMiss(id, r)
 			continue
 		}
 		if taken, own := t.pageTakes(id, r); taken {
 			if own {
 				return id, nil
 			}
+			miss |= missCovered
 			continue
 		}
 		d := e.deepHit(r.Center())
@@ -711,8 +821,13 @@ func (t *Tester) rightClickTarget(s string) (nodeID, error) {
 		case want == 0 && e.inside(d, id) && e.pressTarget(d) == e.pressTarget(id):
 			return id, nil
 		}
+		if m := t.clipMiss(id, r.Center()); m != 0 {
+			miss |= m
+		} else {
+			miss |= missCovered
+		}
 	}
-	return 0, fmt.Errorf("ui: no element labeled %q opens its own menu at its middle: another covers it, it has no size, or it is outside the window", s)
+	return 0, fmt.Errorf("ui: no element labeled %q opens its own menu at its middle: %s", s, miss)
 }
 
 // menuOwner returns the innermost of id and the elements around it with
@@ -880,9 +995,10 @@ func (t *Tester) Focus(s string) error {
 // RightClick clicks the middle of the element labeled or showing s with
 // the secondary button, as to open its context menu: its own, or, on an
 // element without one, as a list's row, that of the content it holds
-// there. It returns an error, sending nothing, when the click would open
-// another element's menu, as one over it or inside it with a menu of its
-// own, or the element is outside the window.
+// there. It does not scroll an element into view: it returns an error,
+// sending nothing, when the click would open another element's menu (as
+// one over it or inside it with a menu of its own), or the element is
+// scrolled or clipped out of view, empty or outside the window.
 func (t *Tester) RightClick(s string) error {
 	id, err := t.rightClickTarget(s)
 	if err != nil {
