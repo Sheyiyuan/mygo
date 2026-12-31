@@ -182,7 +182,9 @@ func (v *Content) AttachContent(conn *surface.Conn) {
 	h.textGen = e.text.Generation()
 	h.direction()
 	h.watchFonts()
-	go text.Shared().Preload()
+	if conn.Surface.Native().WaylandDisplay == 0 {
+		go text.Shared().Preload()
+	}
 	if h.preparesGPU() {
 		prepareGPU(conn.Surface, nil)
 	}

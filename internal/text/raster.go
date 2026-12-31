@@ -518,6 +518,7 @@ func (s *System) glyphLocked(f *Font, id uint32, scale, x float32, shade Shade, 
 	if f == nil {
 		return GlyphImage{}
 	}
+	_ = s.engine()
 	shade = f.shadeFor(shade)
 	subpixel := opaque && s.subpixel
 	hint = !s.unhinted(hint)
@@ -614,6 +615,7 @@ func (s *System) Origin(f *Font, scale, x float32, opaque bool) float32 {
 	if f == nil {
 		return x
 	}
+	_ = s.engine()
 	q, n, carry := s.place(f, scale, opaque && s.subpixel, x)
 	return float32(math.Floor(float64(x))) + carry + float32(q)/float32(n)
 }
@@ -777,6 +779,9 @@ func (s *System) rasterizeShadow(f *Font, id uint32, scale, dx float32, shade Sh
 func (s *System) TextParams() scene.TextParams {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.eng == nil {
+		return scene.TextParams{}
+	}
 	p, subpixel := s.engine().textParams()
 	s.subpixel = subpixel
 	return p

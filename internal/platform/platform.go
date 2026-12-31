@@ -82,6 +82,18 @@ type TitleBar struct{ Height, Left, Right, Bottom, ControlsLeft, ControlsRight i
 // Color is an 8-bit RGBA color.
 type Color struct{ R, G, B, A uint8 }
 
+// LayerAnchor is a bitmask of screen edges a Wayland layer-shell surface
+// anchors to (zwlr_layer_shell_v1). Zero keeps the backend's default placement.
+type LayerAnchor uint32
+
+// Layer shell anchor edges.
+const (
+	AnchorTop    LayerAnchor = 1 << 0
+	AnchorBottom LayerAnchor = 1 << 1
+	AnchorLeft   LayerAnchor = 1 << 2
+	AnchorRight  LayerAnchor = 1 << 3
+)
+
 // Backend is implemented by every native backend.
 type Backend interface {
 	// Name identifies the backend, for example "darwin/wkwebview".
@@ -536,6 +548,14 @@ type WindowOptions struct {
 	// ones included, out of the taskbar and the app switcher, and on macOS
 	// takes the keyboard without activating the app.
 	Panel bool
+
+	// LayerAnchor, LayerExclusiveZone, LayerMargins ([top, right, bottom, left])
+	// and LayerDisplayID optionally configure native Wayland zwlr_layer_shell_v1
+	// placement (Linux zakochan backend). Zero values preserve default behavior.
+	LayerAnchor        LayerAnchor
+	LayerExclusiveZone *int
+	LayerMargins       [4]int
+	LayerDisplayID     *int64
 
 	// UserScripts are injected into every page, in order.
 	UserScripts []UserScript

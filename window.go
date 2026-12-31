@@ -59,6 +59,18 @@ type Size struct{ Width, Height int }
 // the top-left corner of the primary display).
 type Rectangle struct{ X, Y, Width, Height int }
 
+// LayerAnchor is a bitmask of screen edges a Wayland layer-shell window
+// anchors to (zwlr_layer_shell_v1). Zero keeps default placement.
+type LayerAnchor uint32
+
+// Layer shell anchor edges.
+const (
+	AnchorTop    LayerAnchor = 1 << 0
+	AnchorBottom LayerAnchor = 1 << 1
+	AnchorLeft   LayerAnchor = 1 << 2
+	AnchorRight  LayerAnchor = 1 << 3
+)
+
 // WindowOptions configures NewWindow. The zero value is a visible,
 // resizable 800x600 window centered on screen.
 type WindowOptions struct {
@@ -255,6 +267,21 @@ type WindowOptions struct {
 	// activating the app, so the app the user was in stays active and gets
 	// the keyboard back when the panel hides.
 	Panel bool
+
+	// LayerAnchor optionally anchors a Linux Wayland layer-shell window to
+	// specific screen edges (AnchorTop, AnchorBottom, AnchorLeft, AnchorRight).
+	// Zero preserves the default placement.
+	LayerAnchor LayerAnchor
+	// LayerExclusiveZone optionally overrides the Wayland layer-shell
+	// exclusive_zone. When nil, overlay windows default to -1 and panels to 0.
+	// Setting 0 lets a card sit adjacent to panels/taskbars without overlapping.
+	LayerExclusiveZone *int
+	// LayerMargins optionally specifies Wayland layer-shell margins in DIPs
+	// in [top, right, bottom, left] order.
+	LayerMargins [4]int
+	// LayerDisplayID optionally targets a specific Display.ID for a Wayland
+	// layer-shell window.
+	LayerDisplayID *int64
 
 	// Page configures the window's web page.
 	Page PageOptions
@@ -876,8 +903,18 @@ func (w *Window) platformOptions(o *WindowOptions) *platform.WindowOptions {
 		ZoomControl:            po.ZoomControl,
 		Schemes:                appSchemes(),
 		Panel:                  o.Panel,
+		LayerAnchor:            platform.LayerAnchor(o.LayerAnchor),
+		LayerMargins:           o.LayerMargins,
 		PictureInPicture:       po.PictureInPicture,
 		ConsumeActivationClick: o.ConsumeActivationClick,
+	}
+	if o.LayerExclusiveZone != nil {
+		z := *o.LayerExclusiveZone
+		p.LayerExclusiveZone = &z
+	}
+	if o.LayerDisplayID != nil {
+		id := *o.LayerDisplayID
+		p.LayerDisplayID = &id
 	}
 	if o.Panel {
 		p.Minimizable, p.Maximizable, p.Fullscreenable = false, false, false

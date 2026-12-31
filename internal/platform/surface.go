@@ -561,6 +561,10 @@ type SurfaceNative struct {
 	View, Layer uintptr
 	// Widget is the surface's GtkWidget (Linux).
 	Widget uintptr
+	// WaylandDisplay and WaylandSurface are the native wl_display* and
+	// wl_surface* handles of a Wayland surface (Linux zakochan backend).
+	WaylandDisplay uintptr
+	WaylandSurface uintptr
 	// DMABUF shows the frames a GPU renderer draws into DMA-BUFs, which
 	// the toolkit composites, or scans out, without copying them (Linux's
 	// GTK 4); nil where the surface takes frames in memory only.

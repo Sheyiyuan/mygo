@@ -152,6 +152,29 @@ func TestWindowDragKeepsFocus(t *testing.T) {
 	}
 }
 
+func TestDragWindowSecondaryClickBubblesToEnclosingPointerHandler(t *testing.T) {
+	var rightEvents []PointerEventKind
+	tt := NewTester(func() {
+		Box().Style(style.Width(200), style.Height(100)).
+			OnPointer(func(ev PointerEvent) {
+				if ev.Button == 1 {
+					rightEvents = append(rightEvents, ev.Kind)
+				}
+			}).
+			Children(func() {
+				Box().Style(style.Width(200), style.Height(100)).DragWindow()
+			})
+	}, 200, 100)
+	t.Cleanup(tt.Close)
+	tt.RightClickAt(Point{X: 80, Y: 50})
+	if tt.WindowDrags() != 0 {
+		t.Fatalf("secondary click should not start window drag, got %d drags", tt.WindowDrags())
+	}
+	if !slices.Equal(rightEvents, []PointerEventKind{PointerPress, PointerRelease}) {
+		t.Fatalf("rightEvents = %v, want [PointerPress PointerRelease]", rightEvents)
+	}
+}
+
 // The room the window controls take is a signal the view's title bar
 // follows.
 func TestTitleBar(t *testing.T) {
