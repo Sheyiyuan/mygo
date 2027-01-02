@@ -66,19 +66,30 @@ func TestTextParamsLazyAndStartSyncsSubpixel(t *testing.T) {
 	})
 
 	t.Run("Glyph and Origin initialize engine when eng is nil", func(t *testing.T) {
+		src := New()
+		defer src.CloseEngine()
+		lay := src.Layout(Params{Text: "A", Style: Style{Size: 14}})
+		if len(lay.Lines) == 0 || len(lay.Lines[0].Glyphs) == 0 || lay.Lines[0].Glyphs[0].Font == nil {
+			t.Fatal("layout produced no glyph")
+		}
+		g := lay.Lines[0].Glyphs[0]
+
 		for _, name := range []string{"Glyph", "Origin"} {
 			t.Run(name, func(t *testing.T) {
 				s := New()
 				defer s.CloseEngine()
-				f := &Font{Size: 14}
 				switch name {
 				case "Glyph":
-					_ = s.Glyph(f, 0, 1, 0, 0, true, true)
+					_ = s.Glyph(g.Font, g.ID, 1, 0, 0, true, true)
 				case "Origin":
-					_ = s.Origin(f, 1, 0.25, true)
+					_ = s.Origin(g.Font, 1, 0.25, true)
 				}
 				if s.eng == nil {
 					t.Fatalf("%s did not initialize text engine", name)
+				}
+				_, wantSubpixel := s.eng.textParams()
+				if s.subpixel != wantSubpixel {
+					t.Fatalf("%s left s.subpixel = %v, want %v", name, s.subpixel, wantSubpixel)
 				}
 			})
 		}
