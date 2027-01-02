@@ -158,6 +158,9 @@ func (e *engine) paint() {
 		if corner > 0 {
 			cur.Ops = append(cur.Ops, scene.Op{Kind: scene.OpPopClip})
 		}
+		if len(cur.Glyphs) > 0 && cur.Text == (scene.TextParams{}) {
+			cur.Text = e.text.TextParams()
+		}
 		// Kept for the next paint's.
 		e.opaqueUnder = e.painter.under[:0]
 		e.holes, e.lastHoles = e.lastHoles[:0], e.painter.holes
@@ -398,11 +401,15 @@ func (e *engine) tryPatchPaint(pw, ph int, s float32) bool {
 	fleeting, spilled := e.text.TransientUses(), e.spilled()
 	savedMarks := len(e.paintMarks)
 	e.painter.self(target, tx, ty, [3]int32{}, [3]int32{}, false)
+	if len(cur.Glyphs) > 0 && cur.Text == (scene.TextParams{}) {
+		cur.Text = e.text.TextParams()
+	}
 
 	// Verify target's output is simple, whole, non-fleeting, same op count, and
 	// did not cause an atlas repack.
 	gens := [2]uint64{e.text.MaskAtlas.Generation(), e.text.ColorAtlas.Generation()}
 	ok := !e.text.Full() && gens == e.textGen &&
+		cur.Text == prev.Text &&
 		len(e.painter.holes) == 0 && len(e.canvasDraws) == 0 &&
 		(e.paths == nil || len(e.paths.spill.layers) == 0) &&
 		len(cur.Effects) == 0 && len(cur.Wide) == 0 && len(cur.Images) == 0 &&
