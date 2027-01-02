@@ -631,6 +631,7 @@ func TestReuseResetsFontRendering(t *testing.T) {
 func TestTextParamsLazyStartSyncsSubpixel(t *testing.T) {
 	const family = "MyGo Test Lazy Subpixel"
 	s := New()
+	defer s.CloseEngine()
 	s.SetFontRendering("subpixel", "slight", "rgb", false)
 	// Before the engine starts, TextParams must stay lazy (zero value, eng == nil).
 	_ = s.TextParams()
