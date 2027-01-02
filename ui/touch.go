@@ -273,7 +273,10 @@ type fingers struct {
 	over     map[nodeID]*overState
 	bouncing []nodeID
 	caught   []nodeID
-	stepAt   time.Time
+	// stepAt is the time of the last frame that moved what fingers left
+	// going, and starts says that something was left going since (begin).
+	stepAt time.Time
+	starts bool
 	// cancels are the press delay's and the long press's timers.
 	pressTimer, holdTimer func()
 	// backOn is what the surface was last told of the back.
@@ -408,7 +411,8 @@ type fling struct {
 	dismisses bool
 	x, y      float32
 	vx, vy    float32 // DIPs a second
-	at        time.Time
+	// at is the time of the frame it moved on to last, zero before its first.
+	at time.Time
 	// spline is each axis's way along OverScroller's spline from at, on
 	// Android; iOS's flings decay instead.
 	spline [2]splineAxis
@@ -819,7 +823,7 @@ func (f *fingers) pointer(ev *platform.SurfaceEvent) bool {
 		} else if vx, vy, ok := flingSpeed(vx, vy, e.touchCfg); ok {
 			// Reduce motion keeps the fling: momentum the user threw is
 			// no decoration, as UIKit's and Android's lists fling on.
-			fl := fling{on: true, target: was.target, dismisses: was.dismisses, x: was.x0, y: was.y0, vx: vx, vy: vy, at: f.now()}
+			fl := fling{on: true, target: was.target, dismisses: was.dismisses, x: was.x0, y: was.y0, vx: vx, vy: vy}
 			if was.target != 0 && int(was.target) < len(e.nodes) {
 				fl.targetGen = e.n(was.target).gen
 			} else if was.scroller != 0 && int(was.scroller) < len(e.nodes) && e.n(was.scroller).flags&flagRemoved == 0 {
@@ -830,7 +834,7 @@ func (f *fingers) pointer(ev *platform.SurfaceEvent) bool {
 			if overscrollKind == overscrollStretch {
 				f.fl.spline = [2]splineAxis{androidSpline(vx, e.scale), androidSpline(vy, e.scale)}
 			}
-			f.stepAt = f.now()
+			f.starts = true
 			e.fingersMove = true
 			e.wake()
 		}
@@ -1778,7 +1782,7 @@ func (f *fingers) startBounce(id nodeID, vx, vy float32) {
 		return
 	}
 	if len(f.bouncing) == 0 && !f.fl.on {
-		f.stepAt = f.now()
+		f.starts = true
 	}
 	f.bouncing = append(f.bouncing, id)
 	e.fingersMove = true
@@ -1833,9 +1837,27 @@ func (f *fingers) catchBounces() {
 	f.bouncing = kept
 }
 
+// begin has what a finger left going since the last frame go on from that
+// frame, or from a refresh before now if it is longer ago. It does not go
+// on from when the finger lifted, which the window's clock tells: frames
+// come by the display's, and the two may be tens of milliseconds apart
+// (windowHost.frameTime), by which the first step would be too long.
+func (f *fingers) begin(now time.Time) {
+	f.starts = false
+	if first := now.Add(-f.e.frameInterval()); f.stepAt.Before(first) {
+		f.stepAt = first
+	}
+	if f.fl.at.IsZero() {
+		f.fl.at = f.stepAt
+	}
+}
+
 // tick moves on what fingers left going to now, and reports whether
 // something still moves.
 func (f *fingers) tick(now time.Time) bool {
+	if f.starts {
+		f.begin(now)
+	}
 	dt := float32(now.Sub(f.stepAt).Seconds())
 	moving := false
 	// Keep FrameAhead hosts (iOS CADisplayLink, Android Choreographer) armed
@@ -2370,7 +2392,8 @@ func (f *fingers) scrollToTop() {
 			return
 		}
 		speed := off * -float32(math.Log(flingDecay)) * 1000
-		f.fl = fling{on: true, target: id, targetGen: e.n(id).gen, x: x, y: y, vy: -speed - flingStop, at: f.now()}
+		f.fl = fling{on: true, target: id, targetGen: e.n(id).gen, x: x, y: y, vy: -speed - flingStop}
+		f.starts = true
 		e.fingersMove = true
 		e.wake()
 		return
